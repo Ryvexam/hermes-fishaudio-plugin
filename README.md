@@ -139,4 +139,7 @@ a plugin when no subdirectory is specified in the install identifier.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Free to use, modify, and redistribute
+(including commercially), as long as the copyright notice — crediting
+**Ryvexam** as the original author — stays in copies and substantial
+portions of the software.
