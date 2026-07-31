@@ -6,6 +6,7 @@ calls are mocked. Run with: pytest tests/
 
 import io
 import os
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -206,6 +207,7 @@ class TestSynthesize:
         resp = MagicMock()
         resp.status_code = status
         resp.text = text
+        resp.content = b"".join(chunks)
         resp.iter_content.return_value = iter(chunks)
         return resp
 
@@ -321,3 +323,304 @@ class TestRegister:
         ctx.register_tts_provider.assert_called_once()
         registered = ctx.register_tts_provider.call_args.args[0]
         assert isinstance(registered, fp.FishAudioTTSProvider)
+
+
+# ---------------------------------------------------------------------------
+# Voice aliases
+# ---------------------------------------------------------------------------
+
+
+class TestVoiceAliases:
+    def test_resolve_known_alias(self):
+        cfg = {"voices": {"jarvis": "ref-abc-123"}}
+        assert fp._resolve_voice_alias("jarvis", cfg) == "ref-abc-123"
+
+    def test_unknown_name_passes_through_unchanged(self):
+        cfg = {"voices": {"jarvis": "ref-abc-123"}}
+        assert fp._resolve_voice_alias("some-raw-reference-id", cfg) == "some-raw-reference-id"
+
+    def test_none_passes_through(self):
+        assert fp._resolve_voice_alias(None, {"voices": {}}) is None
+
+    def test_synthesize_resolves_alias_to_reference_id(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("FISH_AUDIO_API_KEY", "fk-test")
+        resp = MagicMock(status_code=200, content=b"audio", text="")
+        cfg = {"voices": {"jarvis": "ref-real-id"}}
+        with patch.object(fp, "_load_config", return_value=cfg), \
+             patch.object(fp.requests, "post", return_value=resp) as mock_post:
+            fp.FishAudioTTSProvider().synthesize("hi", str(tmp_path / "out.mp3"), voice="jarvis")
+        assert mock_post.call_args.kwargs["json"]["reference_id"] == "ref-real-id"
+
+    def test_list_voices_includes_configured_aliases(self, monkeypatch):
+        monkeypatch.delenv("FISH_AUDIO_API_KEY", raising=False)
+        cfg = {"voices": {"jarvis": "ref-1", "martin": "ref-2"}}
+        with patch.object(fp, "_load_config", return_value=cfg):
+            voices = fp.FishAudioTTSProvider().list_voices()
+        ids = {v["id"] for v in voices}
+        assert ids == {"jarvis", "martin"}
+
+
+# ---------------------------------------------------------------------------
+# Presets
+# ---------------------------------------------------------------------------
+
+
+class TestPresets:
+    def test_resolve_known_preset(self):
+        cfg = {"presets": {"radio": {"model": "s2.1-pro", "temperature": 0.9}}}
+        assert fp._resolve_preset("radio", cfg) == {"model": "s2.1-pro", "temperature": 0.9}
+
+    def test_resolve_unknown_preset_returns_empty(self):
+        cfg = {"presets": {"radio": {}}}
+        assert fp._resolve_preset("nope", cfg) == {}
+
+    def test_resolve_no_preset_name_returns_empty(self):
+        assert fp._resolve_preset(None, {"presets": {"radio": {}}}) == {}
+
+    def test_effective_config_merges_preset_over_base(self):
+        cfg = {"model": "s1", "temperature": 0.5, "presets": {"radio": {"temperature": 0.9}}}
+        merged = fp._effective_config(cfg, "radio")
+        assert merged["model"] == "s1"        # unaffected base value kept
+        assert merged["temperature"] == 0.9   # preset value wins
+
+    def test_effective_config_no_preset_returns_base_unchanged(self):
+        cfg = {"model": "s1"}
+        assert fp._effective_config(cfg, None) is cfg
+
+    def test_synthesize_applies_preset_via_extra(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("FISH_AUDIO_API_KEY", "fk-test")
+        resp = MagicMock(status_code=200, content=b"audio", text="")
+        cfg = {
+            "model": "s1",
+            "presets": {"jarvis": {"model": "s2.1-pro", "temperature": 0.9, "voice": "ref-jarvis"}},
+        }
+        with patch.object(fp, "_load_config", return_value=cfg), \
+             patch.object(fp.requests, "post", return_value=resp) as mock_post:
+            fp.FishAudioTTSProvider().synthesize("hi", str(tmp_path / "out.mp3"), preset="jarvis")
+        assert mock_post.call_args.kwargs["headers"]["model"] == "s2.1-pro"
+        assert mock_post.call_args.kwargs["json"]["temperature"] == 0.9
+        assert mock_post.call_args.kwargs["json"]["reference_id"] == "ref-jarvis"
+
+    def test_explicit_call_args_still_win_over_preset(self, monkeypatch, tmp_path):
+        # An explicit `model=` kwarg is a stronger signal than a preset's
+        # default model — the caller asked for something specific.
+        monkeypatch.setenv("FISH_AUDIO_API_KEY", "fk-test")
+        resp = MagicMock(status_code=200, content=b"audio", text="")
+        cfg = {"presets": {"jarvis": {"model": "s2.1-pro"}}}
+        with patch.object(fp, "_load_config", return_value=cfg), \
+             patch.object(fp.requests, "post", return_value=resp) as mock_post:
+            fp.FishAudioTTSProvider().synthesize(
+                "hi", str(tmp_path / "out.mp3"), preset="jarvis", model="s1",
+            )
+        assert mock_post.call_args.kwargs["headers"]["model"] == "s1"
+
+    def test_preset_is_allowed_through_sanitize_extra(self):
+        assert fp._sanitize_extra({"preset": "jarvis"}) == {"preset": "jarvis"}
+
+
+# ---------------------------------------------------------------------------
+# Zero-shot cloning from a local sample
+# ---------------------------------------------------------------------------
+
+
+class TestCloneReference:
+    def test_no_clone_config_returns_none(self):
+        assert fp._clone_reference({}) is None
+
+    def test_missing_audio_path_returns_none(self):
+        assert fp._clone_reference({"clone": {"text": "hello"}}) is None
+
+    def test_reads_and_encodes_local_file(self, tmp_path):
+        sample = tmp_path / "voice.wav"
+        sample.write_bytes(b"fake-audio-bytes")
+        cfg = {"clone": {"audio_path": str(sample), "text": "reference transcript"}}
+        result = fp._clone_reference(cfg)
+        assert len(result) == 1
+        assert result[0]["text"] == "reference transcript"
+        import base64 as _b64
+        assert _b64.b64decode(result[0]["audio"]) == b"fake-audio-bytes"
+
+    def test_missing_file_returns_none_not_raise(self, tmp_path):
+        cfg = {"clone": {"audio_path": str(tmp_path / "does-not-exist.wav")}}
+        assert fp._clone_reference(cfg) is None
+
+    def test_clone_reference_used_in_body_over_reference_id(self, tmp_path):
+        sample = tmp_path / "voice.wav"
+        sample.write_bytes(b"abc")
+        cfg = {"voice": "some-reference-id", "clone": {"audio_path": str(sample)}}
+        body = fp._build_body("hi", voice=None, fmt="mp3", speed=None, cfg=cfg, extra={})
+        assert "references" in body
+        assert "reference_id" not in body
+
+    def test_extra_cannot_supply_audio_path(self):
+        # "clone" / "audio_path" aren't in the allow-list — a tool call
+        # can't make this plugin read an arbitrary local file.
+        assert fp._sanitize_extra({"audio_path": "/etc/passwd", "clone": {}}) == {}
+
+
+# ---------------------------------------------------------------------------
+# Local response cache
+# ---------------------------------------------------------------------------
+
+
+class TestCache:
+    def test_disabled_by_default(self, tmp_path):
+        cfg = {"cache": {"dir": str(tmp_path)}}
+        fp._cache_put(cfg, "key1", "mp3", b"data")
+        assert fp._cache_get(cfg, "key1", "mp3") is None
+        assert not (tmp_path / "key1.mp3").exists()
+
+    def test_put_then_get_roundtrip(self, tmp_path):
+        cfg = {"cache": {"enabled": True, "dir": str(tmp_path)}}
+        fp._cache_put(cfg, "key1", "mp3", b"hello-audio")
+        assert fp._cache_get(cfg, "key1", "mp3") == b"hello-audio"
+
+    def test_miss_returns_none(self, tmp_path):
+        cfg = {"cache": {"enabled": True, "dir": str(tmp_path)}}
+        assert fp._cache_get(cfg, "nonexistent", "mp3") is None
+
+    def test_cache_key_stable_for_same_inputs(self):
+        body = {"text": "hi", "format": "mp3"}
+        assert fp._cache_key(body, "s1") == fp._cache_key(dict(body), "s1")
+
+    def test_cache_key_differs_for_different_model(self):
+        body = {"text": "hi", "format": "mp3"}
+        assert fp._cache_key(body, "s1") != fp._cache_key(body, "s2-pro")
+
+    def test_lru_eviction_respects_max_entries(self, tmp_path):
+        cfg = {"cache": {"enabled": True, "dir": str(tmp_path), "max_entries": 2}}
+        fp._cache_put(cfg, "a", "mp3", b"1")
+        fp._cache_put(cfg, "b", "mp3", b"2")
+        fp._cache_put(cfg, "c", "mp3", b"3")
+        remaining = {p.stem for p in tmp_path.iterdir() if p.name != fp._LRU_INDEX_NAME}
+        assert remaining == {"b", "c"}  # oldest ("a") evicted first, explicit write order
+
+    def test_lru_index_deduplicates_on_rewrite(self, tmp_path):
+        # Writing the same key again should move it to most-recent,
+        # not create a duplicate index entry.
+        cfg = {"cache": {"enabled": True, "dir": str(tmp_path), "max_entries": 2}}
+        fp._cache_put(cfg, "a", "mp3", b"1")
+        fp._cache_put(cfg, "b", "mp3", b"2")
+        fp._cache_put(cfg, "a", "mp3", b"1-updated")  # re-touch "a"
+        fp._cache_put(cfg, "c", "mp3", b"3")  # now "b" is oldest, should be evicted
+        remaining = {p.stem for p in tmp_path.iterdir() if p.name != fp._LRU_INDEX_NAME}
+        assert remaining == {"a", "c"}
+
+    def test_synthesize_skips_network_on_cache_hit(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("FISH_AUDIO_API_KEY", "fk-test")
+        cache_dir = tmp_path / "cache"
+        cfg = {"cache": {"enabled": True, "dir": str(cache_dir)}}
+        # Pre-populate the cache for the exact body/model this call will produce.
+        body = fp._build_body("hi", voice=None, fmt="mp3", speed=None, cfg=cfg, extra={})
+        key = fp._cache_key(body, "s1")
+        fp._cache_put(cfg, key, "mp3", b"cached-audio")
+
+        with patch.object(fp, "_load_config", return_value=cfg), \
+             patch.object(fp.requests, "post") as mock_post:
+            out = fp.FishAudioTTSProvider().synthesize("hi", str(tmp_path / "out.mp3"))
+        mock_post.assert_not_called()
+        assert Path(out).read_bytes() == b"cached-audio"
+
+    def test_stream_caches_after_full_consumption(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("FISH_AUDIO_API_KEY", "fk-test")
+        cache_dir = tmp_path / "cache"
+        cfg = {"cache": {"enabled": True, "dir": str(cache_dir)}}
+        resp = MagicMock(status_code=200, text="")
+        resp.iter_content.return_value = iter([b"chunk1", b"chunk2"])
+        with patch.object(fp, "_load_config", return_value=cfg), \
+             patch.object(fp.requests, "post", return_value=resp):
+            chunks = list(fp.FishAudioTTSProvider().stream("hi"))
+        assert b"".join(chunks) == b"chunk1chunk2"
+        cached_files = [p for p in cache_dir.iterdir() if p.name != fp._LRU_INDEX_NAME]
+        assert len(cached_files) == 1
+        assert cached_files[0].read_bytes() == b"chunk1chunk2"
+
+
+# ---------------------------------------------------------------------------
+# Daily character budget
+# ---------------------------------------------------------------------------
+
+
+class TestDailyBudget:
+    def test_unlimited_by_default(self, tmp_path):
+        cfg = {"cache": {"dir": str(tmp_path / "cache")}}
+        fp._check_and_consume_budget(cfg, 10_000)  # should not raise
+
+    def test_within_budget_does_not_raise(self, tmp_path):
+        cfg = {"daily_char_budget": 1000, "cache": {"dir": str(tmp_path / "cache")}}
+        fp._check_and_consume_budget(cfg, 500)  # should not raise
+
+    def test_exceeding_budget_raises(self, tmp_path):
+        cfg = {"daily_char_budget": 100, "cache": {"dir": str(tmp_path / "cache")}}
+        fp._check_and_consume_budget(cfg, 60)
+        with pytest.raises(RuntimeError, match="budget exceeded"):
+            fp._check_and_consume_budget(cfg, 60)  # 60 + 60 > 100
+
+    def test_usage_persists_across_calls_same_day(self, tmp_path):
+        cfg = {"daily_char_budget": 1000, "cache": {"dir": str(tmp_path / "cache")}}
+        fp._check_and_consume_budget(cfg, 300)
+        fp._check_and_consume_budget(cfg, 300)
+        with pytest.raises(RuntimeError):
+            fp._check_and_consume_budget(cfg, 500)  # 300+300+500 > 1000
+
+    def test_synthesize_raises_when_over_budget(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("FISH_AUDIO_API_KEY", "fk-test")
+        cfg = {"daily_char_budget": 5, "cache": {"dir": str(tmp_path / "cache")}}
+        with patch.object(fp, "_load_config", return_value=cfg), \
+             patch.object(fp.requests, "post") as mock_post:
+            with pytest.raises(RuntimeError, match="budget exceeded"):
+                fp.FishAudioTTSProvider().synthesize("this is way more than five characters", str(tmp_path / "out.mp3"))
+        mock_post.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Retry logic
+# ---------------------------------------------------------------------------
+
+
+class TestRetry:
+    def test_no_retry_needed_on_first_success(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("FISH_AUDIO_API_KEY", "fk-test")
+        resp = MagicMock(status_code=200, content=b"audio", text="")
+        with patch.object(fp.requests, "post", return_value=resp) as mock_post:
+            fp.FishAudioTTSProvider().synthesize("hi", str(tmp_path / "out.mp3"))
+        assert mock_post.call_count == 1
+
+    def test_retries_on_5xx_then_succeeds(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("FISH_AUDIO_API_KEY", "fk-test")
+        fail = MagicMock(status_code=503, text="server error")
+        ok = MagicMock(status_code=200, content=b"audio", text="")
+        with patch.object(fp.requests, "post", side_effect=[fail, ok]) as mock_post, \
+             patch.object(fp.time, "sleep"):
+            out = fp.FishAudioTTSProvider().synthesize("hi", str(tmp_path / "out.mp3"))
+        assert mock_post.call_count == 2
+        assert Path(out).read_bytes() == b"audio"
+
+    def test_does_not_retry_on_4xx(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("FISH_AUDIO_API_KEY", "fk-test")
+        bad = MagicMock(status_code=401, text="unauthorized")
+        with patch.object(fp.requests, "post", return_value=bad) as mock_post:
+            with pytest.raises(RuntimeError, match="401"):
+                fp.FishAudioTTSProvider().synthesize("hi", str(tmp_path / "out.mp3"))
+        assert mock_post.call_count == 1
+
+    def test_gives_up_after_max_retries(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("FISH_AUDIO_API_KEY", "fk-test")
+        cfg = {"max_retries": 1, "cache": {"dir": str(tmp_path / "cache")}}
+        fail = MagicMock(status_code=503, text="server error")
+        with patch.object(fp, "_load_config", return_value=cfg), \
+             patch.object(fp.requests, "post", return_value=fail) as mock_post, \
+             patch.object(fp.time, "sleep"):
+            with pytest.raises(RuntimeError, match="503"):
+                fp.FishAudioTTSProvider().synthesize("hi", str(tmp_path / "out.mp3"))
+        assert mock_post.call_count == 2  # initial + 1 retry
+
+    def test_retries_on_network_exception(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("FISH_AUDIO_API_KEY", "fk-test")
+        ok = MagicMock(status_code=200, content=b"audio", text="")
+        with patch.object(
+            fp.requests, "post",
+            side_effect=[fp.requests.RequestException("boom"), ok],
+        ) as mock_post, patch.object(fp.time, "sleep"):
+            fp.FishAudioTTSProvider().synthesize("hi", str(tmp_path / "out.mp3"))
+        assert mock_post.call_count == 2

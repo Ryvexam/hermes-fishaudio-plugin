@@ -1,6 +1,6 @@
 name: fishaudio
-version: 1.0.0
-description: "Hermes-native Fish Audio TTS provider — voice cloning, expressive synthesis, and streaming via the public TTSProvider plugin API. No Hermes core files patched."
+version: 1.1.0
+description: "Hermes-native Fish Audio TTS provider — voice cloning, presets, zero-shot cloning, local caching, and streaming via the public TTSProvider plugin API. No Hermes core files patched."
 author: Ryvexam
 license: MIT
 kind: backend

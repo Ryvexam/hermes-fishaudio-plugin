@@ -1,7 +1,7 @@
 [project]
 name = "hermes-fishaudio-plugin"
-version = "1.0.0"
-description = "Hermes-native Fish Audio TTS provider — voice cloning and expressive/streaming synthesis via the public TTSProvider plugin API."
+version = "1.1.0"
+description = "Hermes-native Fish Audio TTS provider — voice cloning, presets, zero-shot cloning, local caching, and streaming via the public TTSProvider plugin API."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Ryvexam" }]
