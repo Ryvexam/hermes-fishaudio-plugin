@@ -1,0 +1,21 @@
+[project]
+name = "hermes-fishaudio-plugin"
+version = "1.0.0"
+description = "Hermes-native Fish Audio TTS provider — voice cloning and expressive/streaming synthesis via the public TTSProvider plugin API."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Ryvexam" }]
+requires-python = ">=3.10"
+dependencies = ["requests>=2.28"]
+
+[project.urls]
+Homepage = "https://github.com/Ryvexam/hermes-fishaudio-plugin"
+Issues = "https://github.com/Ryvexam/hermes-fishaudio-plugin/issues"
+Tracking = "https://github.com/NousResearch/hermes-agent/issues/70068"
+
+[project.optional-dependencies]
+test = ["pytest>=7.0"]
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
