@@ -1,5 +1,11 @@
 # hermes-fishaudio-plugin
 
+[![test](https://github.com/Ryvexam/hermes-fishaudio-plugin/actions/workflows/test.yml/badge.svg)](https://github.com/Ryvexam/hermes-fishaudio-plugin/actions/workflows/test.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![Hermes Agent plugin](https://img.shields.io/badge/Hermes%20Agent-plugin-6f42c1)](https://github.com/NousResearch/hermes-agent)
+[![No core patches](https://img.shields.io/badge/core%20files-not%20patched-brightgreen)](SECURITY.md)
+
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent)-native
 [Fish Audio](https://fish.audio) text-to-speech provider, implemented
 entirely through Hermes's public `TTSProvider` plugin API
